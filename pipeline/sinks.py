@@ -1,3 +1,4 @@
+# pipeline/sinks.py
 """
 Writing results: to datalab (DATALAB_WRITE) and/or to a CSV file (OUTPUT_FILENAME_CSV); nothing with DRY_RUN.
 """

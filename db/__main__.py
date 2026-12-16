@@ -1,3 +1,4 @@
+# db/__main__.py
 """
 python -m db                     Check every database configured in .env: host, route (direct or
                                  tunnel), login, TLS, read-only, and whether a connection works.

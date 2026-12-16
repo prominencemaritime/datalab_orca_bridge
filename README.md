@@ -1,491 +1,284 @@
-# Project template: databases, scheduler, read → process → write
+# datalab_orca_bridge — risk engine → ORCA external_data
 
-A starter repository for data jobs that read core_prominence, core_triton, datalab and/or CSV files,
-process the data in Python, and write the results to datalab and/or CSV, once or on a schedule.
-Copy it for each new project (GitHub: "Use this template"), adapt `main.py`, run.
+A scheduled job that publishes the purchasing **risk-engine** results to the ORCA
+platform. It reads the engine's output in DataLab
+(`analytics.purchasing_case_risk_assignments`) and reconciles it into the ORCA
+**External Data Contract** tables (`external_data.fields`,
+`external_data.field_values`), which the platform renders as a **Risk** column on
+the **Purchase → Case Approval List**: a coloured band chip per case, with a
+hover listing the risk components that fired.
 
-It contains three self-contained modules, copied unchanged into every project, and one example:
-
-| Folder | What it does | Needs |
-|---|---|---|
-| `db/` | Database access: read from any configured database, write to datalab only. TLS, SSH tunnel, IAM login, read-only sessions, timeouts. | `.env` DB_* and SSH_* |
-| `scheduler/` | Runs a function once, or on a schedule set in `.env` (every N hours, times on days, cron). | `.env` USE_SCHEDULER, SCHEDULE_* |
-| `pipeline/` | Run helpers for `main.py`: switches from `.env`, logging, sources (database, CSV), outputs (datalab, CSV), checks before a run. | `.env` DRY_RUN, DATALAB_WRITE, *_CSV, LOG_*; uses `db/` |
-| `example/` | Worked example: monthly boiler metrics per vessel from captain reports, one function per output column. | replace or delete |
+It is built on the `data-pipeline-template` (the `db/`, `scheduler/`, `pipeline/`
+modules are copied unchanged), but the DataFrame read→process→write path is not
+used: the whole job is one atomic SQL reconcile run through `db.execute_script`.
 
 ```
-data-pipeline-template/
-├── main.py                       what the project does: SETTINGS block + run()
+datalab_orca_bridge/
+├── main.py                       entry point: setup_logging() + start(run)
+├── risk_external/
+│   ├── __init__.py
+│   └── sync.py                   the job: pre-flight + execute_script reconcile
 ├── db/                           module: databases                     (copy unchanged)
 ├── scheduler/                    module: once or on a schedule         (copy unchanged)
-├── pipeline/                     module: run helpers                   (copy unchanged)
-├── example/metrics.py            the example's processing              (adapt or delete)
+├── pipeline/                     module: run helpers (settings, logging)(copy unchanged)
 ├── sql/
-│   ├── dql/core/                 queries for core_prominence and core_triton
-│   ├── dql/datalab/              queries for datalab (none yet)
-│   └── ddl/datalab/              tables and views in datalab
-├── certs/global-bundle.pem       AWS RDS certificate bundle (public, committed)
-├── data/                         CSV input and output (gitignored, except data/sample/)
-├── logs/                         log files and scheduler status (gitignored)
-├── tests/                        pytest; tests/integration needs a local PostgreSQL
-├── .env.example                  every setting, with examples → copy to .env
+│   ├── ddl/datalab/
+│   │   ├── external_data.sql         fields + field_values (test harness in DataLab)
+│   │   └── 01_fields_seed.sql        registers the 9 risk fields (seed, run once)
+│   └── dql/datalab/
+│       ├── external_data_sync.sql    the reconcile (execute_script form, no BEGIN/COMMIT)
+│       ├── 02_field_values_load.sql  the same reconcile, psql form (manual runs)
+│       └── verify.sql                post-sync checks (read-only)
+├── docs/
+│   ├── ORCA_SCHEMA_NOTES.md
+│   └── ORCA_admin_questions.md    open questions for the ORCA platform team
+├── certs/global-bundle.pem        AWS RDS certificate bundle (public, committed)
+├── logs/                          log files and scheduler status (gitignored)
+├── tests/
+├── .env.example
 ├── Dockerfile, docker-compose.yml, docker-compose.override.yml.example
 └── requirements.txt, requirements-dev.txt
 ```
 
-Each module folder has a `__version__` in its `__init__.py`, so copies in older projects can be compared
-with the template (see [Updating a project from the template](#updating-a-project-from-the-template)).
+---
+
+## 1. What it writes, and why that shape
+
+The External Data Contract is entity-attribute-value: `fields` is the metric
+catalog (one row per metric), `field_values` holds one value per metric per
+entity. The entity here is the requisition/case: `entity_type =
+'purchasing_requisition'`, `entity_id = pr.id` (the `core_prominence`
+requisition id, a `bigint` — **not** the varchar `case_id`).
+
+Design (one field per metric, all `string`, value in `value_text` only — the
+contract forbids filling more than one value column per row):
+
+| field key | carries | role on the platform |
+|---|---|---|
+| `total_risk` | the overall band (`HIGH`/`MEDIUM`/`LOW`/`INSUFFICIENT_DATA`) | the chip colour |
+| `cost_risk`, `lifetime_risk`, `not_cheapest_risk`, `new_supplier_risk`, `supplier_score_risk`, `spare_quality_risk`, `unplanned_risk`, `one_supplier_risk` | that component's explanation | the hover bullets |
+
+`total_risk` is written for every scored case. A component field is written only
+for cases where that component produced a hover bullet (the engine's
+`hover_details` already keeps MEDIUM/HIGH and drops the rest), so **no row = no
+bullet**. `INSUFFICIENT_DATA` is a first-class chip state, shown, not blank.
+
+Open items that depend on how the platform reads the contract are tracked in
+`docs/ORCA_admin_questions.md` — read it before any production cutover.
 
 ---
 
-## 1. One-time: set up the template repository
+## 2. The reconcile
 
-1. On GitHub, create an empty private repository `dskliros/data-pipeline-template` (no README, no .gitignore).
-2. On the Mac, put the files in place and add the certificate bundle (the one the risk engine uses):
+`sql/dql/datalab/external_data_sync.sql`, run via `db.execute_script("datalab", …)`
+in one transaction:
 
-   ```zsh
-   cd ~/Projects                                   # or wherever your projects live
-   unzip ~/Downloads/template.zip                  # creates ./template
-   mv template data-pipeline-template && cd data-pipeline-template
-   cp /path/to/purchasing-risk-engine/secrets/global-bundle.pem certs/
-   git init -b main
-   git add -A
-   git commit -m "Project template: db, scheduler, pipeline, example"
-   git remote add origin git@github.com:dskliros/data-pipeline-template.git
-   git push -u origin main
-   ```
+1. **UPSERT** every `(field_id, entity_id)` that should exist now
+   (`ON CONFLICT (field_id, entity_id) DO UPDATE`).
+2. **DELETE** any of **our** field rows no longer desired — a component dropped
+   out of a case's `hover_details`, or the case disappeared. Scoped strictly to
+   the nine field ids, so other teams' fields on `purchasing_requisition` are
+   never touched. No `TRUNCATE`, no full-table `replace`.
 
-3. On GitHub: repository **Settings → General → tick "Template repository"**.
+The DataFrame sink is deliberately not used: its `upsert` mode can't express the
+scoped delete, and `replace` would truncate the whole shared table (which the
+contract forbids). `execute_script` gives one atomic, correctly-scoped reconcile.
 
-`global-bundle.pem` is AWS's public certificate bundle, not a secret; it is committed so that every
-project verifies the database certificates without extra setup. `.gitignore` excludes every other `.pem`.
+`02_field_values_load.sql` is the same logic with explicit `BEGIN`/`COMMIT` for
+running by hand in psql; `external_data_sync.sql` drops those because
+`execute_script` manages the transaction itself.
 
 ---
 
-## 2. New project, step by step
-
-### On GitHub
-**dskliros/data-pipeline-template → Use this template → Create a new repository**: owner dskliros, name, Private.
-
-### On the Mac
+## 3. Setup
 
 ```zsh
-cd ~/Projects
-git clone git@github.com:dskliros/<project>.git
-cd <project>
-
-# Python 3.14 virtualenv (pyenv-virtualenv)
-pyenv virtualenv 3.14.5 <project>_env
-pyenv local <project>_env
-pip install -r requirements-dev.txt
-
-# Settings for the Mac
 cp .env.example .env
 vim .env
 ```
 
-In `.env` on the Mac, fill in at least:
-- `USE_SSH_TUNNEL=True`, `SSH_HOST` (datalab_t3a), `SSH_USER`, `SSH_KEY_PATH=/Users/YOU/.ssh/datalab_prominence_prod.pem`
-- `DB_PASS_PROMINENCE`; for Triton `DB_NAME_TRITON`, `DB_USER_TRITON`, `DB_PASS_TRITON` (or empty `DB_HOST_TRITON`)
-- `DB_NAME_DATALAB`, `DB_USER_DATALAB` (IAM login: no password; the keys come from `~/.aws/credentials`)
+The job uses the **datalab** connection only (it reads `analytics.*` and
+`core_prominence_public.*`, both schemas inside DataLab, and writes
+`external_data.*`). `prominence`/`triton` need not be configured for this job,
+though `python -m db` will check them if their `DB_HOST_*` is set.
 
-Then check, in this order:
+In `.env`, fill in at least:
+- `DB_NAME_DATALAB`, `DB_USER_DATALAB` (IAM login, no password; credentials from
+  `~/.aws/credentials` on the Mac, the instance role on a server)
+- On the Mac, the SSH tunnel for prominence/triton if you keep them configured
+  (`USE_SSH_TUNNEL=True`, `SSH_HOST`, `SSH_USER`, `SSH_KEY_PATH`); DataLab is
+  always reached directly (`USE_SSH_TUNNEL_DATALAB=False`).
+- To write: `DATALAB_WRITE=True`.
 
-```zsh
-python -m db                    # each database: route, login, TLS, read-only, OK or the error
-pytest                          # unit tests, no database needed
-python -m main                  # the example: query, compute, show the result; writes nothing yet
-```
-
-To write the example to datalab:
-
-```zsh
-python -m db apply sql/ddl/datalab/example_boiler_monthly.sql    # once: creates table and view
-DATALAB_WRITE=True python -m main                                  # one run with writing switched on
-```
-
-To try it without database access: `DATA_FILENAME_CSV=sample/boiler_report_inputs.csv` in `.env` and
-`DATABASES = []` in `main.py`.
-
-### Make it your project
-1. `main.py`: the SETTINGS block (databases, query, parameters, datalab target) and `run()`.
-2. `sql/dql/...`: your queries. `sql/ddl/datalab/...`: your tables and views.
-3. Your processing, in place of `example/metrics.py` (keep the pattern: one function per output column).
-4. Delete what you don't use ([section 10](#10-deleting-what-a-project-does-not-use)).
-5. `.env`: switches and schedule.
-6. Commit and push ([section 12](#12-git-commands)).
+The datalab user must be `data` or a member of it: `external_data` and its tables
+are owned by `data`, so the UPSERT/DELETE need that role. `python -m db` prints
+`current_user` — confirm it is `data@…`.
 
 ---
 
-## 3. Where each setting lives
+## 4. Running
 
-**`.env`**: what differs between machines, or what you switch without touching code.
-**`main.py`**: what the job does.
+```zsh
+python -m db                                           # connections: route, login, TLS, OK/error
+pytest                                                 # unit tests, no database needed
 
-| Setting | Where | Default |
-|---|---|---|
-| Database connections `DB_*_<NAME>`, `SSH_*` | `.env` | see `.env.example` |
-| `DRY_RUN`: read, compute and check, write nothing | `.env` | False |
-| `DATALAB_WRITE`: write results to datalab | `.env` | False |
-| `DATA_FILENAME_CSV`: input CSV file(s) | `.env` | empty = none |
-| `OUTPUT_FILENAME_CSV`: output CSV file | `.env` | empty = none |
-| `USE_SCHEDULER`, `SCHEDULE_*` | `.env` | False |
-| `LOG_LEVEL`, `LOG_FILE` | `.env` | INFO; console only (`.env.example`: main.log) |
-| Databases to read, query file, query parameters | `main.py` | prominence; all active vessels; last 365 days |
-| Datalab table, write mode, key | `main.py` (`DATALAB`) | analytics.example_boiler_monthly, upsert |
-| Processing | `example/metrics.py` (yours) | |
+# one-time: create the tables (DataLab test harness) and register the fields
+python -m db apply sql/ddl/datalab/external_data.sql   # fields + field_values + ownership to data
+python -m db apply sql/ddl/datalab/01_fields_seed.sql  # the 9 risk fields
 
-Rules for `.env`:
-- **No comments on the same line as a value**: python-decouple keeps them as part of the value.
-- **Special characters** (passwords with `$`, `#`, spaces): wrap the value in single quotes, `DB_PASS_X='p@ss$w#rd'`.
-  python-decouple and Docker Compose both read single-quoted values literally.
-- **Empty = not set**: the default applies.
-- **The environment wins over `.env`**, for one-off changes without editing the file:
-  `DRY_RUN=True python -m main`, or in Docker `docker compose run --rm -e DRY_RUN=True app`.
+# a dry run validates the tables and writes nothing
+DRY_RUN=True python -m main
+
+# the real reconcile into external_data.field_values
+DATALAB_WRITE=True python -m main
+
+# verify (read-only): row counts per field, invariants, band distribution
+psql "$DATALAB_URL" -f sql/dql/datalab/verify.sql      # or \i from a psql session
+```
+
+`verify.sql` checks B, D and E should each return 0 rows; A/C/F are summaries.
+
+To run on a schedule, set `USE_SCHEDULER=True` and one `SCHEDULE_*` group in
+`.env` (see §6), then `python -m main` (or `docker compose up -d`).
 
 ---
 
-## 4. main.py
+## 5. main.py and the job
 
-`main.py` reads top to bottom:
+`main.py` is minimal: `setup_logging()` then `sys.exit(start(run))`. All the work
+is in `risk_external/sync.py`:
 
-1. **SETTINGS**: constants for what the job reads and writes. Each has commented-out alternatives
-   underneath: to switch, comment out the active line and uncomment the alternative.
-2. **`run()`**: the steps, each one line, with commented-out alternatives:
-   - **check**: `check_before_run(databases=DATABASES, datalab=DATALAB)` fails in seconds, with a
-     message saying what to fix, if a database is unreachable, a CSV file is missing, or (with
-     `DATALAB_WRITE=True`) the datalab table is missing or lacks columns.
-   - **read**: `read_db(...)` per database and `read_csv_files(...)`; `combine()` stacks them into one
-     DataFrame with a `source` column. All sources must have the same columns.
-   - **process**: `compute_monthly_metrics(raw)`.
-   - **write**: `write_outputs(result, datalab=DATALAB)`: datalab if `DATALAB_WRITE=True`, CSV if
-     `OUTPUT_FILENAME_CSV` is set, nothing (but a log of what would happen) if `DRY_RUN=True`.
-3. **`sys.exit(start(run))`**: runs `run()` once, or on the schedule if `USE_SCHEDULER=True`.
+- **pre-flight** (always, even under `DRY_RUN`): `check_table` confirms both
+  tables exist and `field_values` has the `(field_id, entity_id)` upsert key,
+  failing fast with a clear message otherwise.
+- **guards**: `DRY_RUN=True` logs intent and writes nothing; `DATALAB_WRITE=False`
+  skips the write.
+- **write**: `execute_script("datalab", external_data_sync.sql)`.
+- **finally**: `close_all()` drops connections/tunnels, so the next scheduled run
+  opens fresh ones.
 
-Why explicit steps rather than one `pipeline(db=..., since=..., write=...)` function with flags: each
-project's `main.py` then shows exactly what it does, and each option sits on the call it affects.
-
-Exit codes: 0 success, 1 failed run, 2 setup problem (message only, no traceback), 130 Ctrl+C,
-143 stopped by `docker stop` during a single run (the database rolls back an unfinished write).
-
----
-
-## 5. Running
-
-### Mac, in the venv (development)
-
-```zsh
-python -m main                  # once (USE_SCHEDULER=False)
-DRY_RUN=True python -m main     # once, writing nothing
-python -m scheduler             # the schedule in .env and the next 5 run times
-pytest                          # tests
-```
-
-### Mac, in Docker
-
-```zsh
-cp docker-compose.override.yml.example docker-compose.override.yml
-vim docker-compose.override.yml           # replace /Users/YOU (echo $HOME) in the two paths
-docker compose build
-docker compose run --rm app python -m db  # check the databases from inside the container
-docker compose run --rm app               # one run
-```
-
-The override file mounts the SSH key and `~/.aws` (read-only) and points `SSH_KEY_PATH` at the mounted
-key. It is gitignored: Compose merges it automatically, so it must never exist on a server.
-
-### Server (datalab_m7i)
-
-The servers connect directly: `USE_SSH_TUNNEL=False`, and datalab's IAM login uses the server's instance
-role, so nothing is mounted. Projects live in `/srv/repos/<group>/<project>`.
-
-First deployment:
-
-```zsh
-cd /srv/repos/<group>
-git clone git@github.com:dskliros/<project>.git
-cd <project>
-cp .env.example .env
-vim .env                                            # server values: USE_SSH_TUNNEL=False, passwords, switches
-docker compose build
-docker compose run --rm app python -m db            # all databases OK?
-docker compose run --rm app python -m db apply sql/ddl/datalab/<table>.sql   # new tables, once
-docker compose run --rm -e DRY_RUN=True -e USE_SCHEDULER=False app      # dry run of one pass
-```
-
-Then, depending on `USE_SCHEDULER` in the server's `.env`:
-
-| `USE_SCHEDULER` | `restart:` in docker-compose.yml | Start |
-|---|---|---|
-| False (one run per call) | `"no"` | `docker compose run --rm app` |
-| True (scheduled) | `unless-stopped` | `docker compose up -d --build` |
-
-With `unless-stopped` and `USE_SCHEDULER=False`, Docker restarts each finished run: it runs in a loop.
-With `"no"` and `USE_SCHEDULER=True`, the scheduler does not come back after a reboot.
-
-Updates (after `git push` on the Mac):
-
-```zsh
-cd /srv/repos/<group>/<project>
-git pull --ff-only
-docker compose build
-docker compose run --rm -e DRY_RUN=True -e USE_SCHEDULER=False app     # dry run of one pass
-docker compose up -d                                                    # scheduled projects
-```
-
-Watching it:
-
-```zsh
-docker compose ps                     # state and health (healthy = scheduler heartbeat < 3 min old)
-docker compose logs -f --tail 100     # console output
-tail -f logs/main.log                 # log file (rotated at 10 MB)
-cat logs/scheduler_status.json        # heartbeat, next run, last run and its exit code
-```
+Exit codes: 0 success, 1 failed run, 2 setup problem (message only), 130 Ctrl+C,
+143 stopped by `docker stop` during a run (the write rolls back).
 
 ---
 
 ## 6. Scheduler
 
-Set in `.env`. `USE_SCHEDULER=False` (default): `python -m main` runs once and exits.
-`USE_SCHEDULER=True`: it runs `run()` on the schedule, which is exactly one of:
+Set in `.env`. `USE_SCHEDULER=False` (default): `python -m main` runs once.
+`USE_SCHEDULER=True`: it runs `run()` on exactly one of:
 
 | Kind | Settings | Example |
 |---|---|---|
 | Every N hours | `SCHEDULE_FREQUENCY_HOURS`, optional `SCHEDULE_START_AT` | `6` and `00:15` → 00:15, 06:15, 12:15, 18:15 |
 | Times on days | `SCHEDULE_TIMES`, optional `SCHEDULE_DAYS` | `06:30,18:30` and `mon-fri` |
-| Cron | `SCHEDULE_CRON` | `0 7 1 * *` (07:00 on the 1st); `0 */2 * * mon-fri` |
+| Cron | `SCHEDULE_CRON` | `0 7 1 * *`; `0 */2 * * mon-fri` |
 
-Check a schedule before deploying: `python -m scheduler` prints it and the next 5 run times.
-
-Behaviour:
-- **One run at a time**: a run due while the previous one still runs is skipped and logged.
-- **Late runs**: a run may start up to `SCHEDULE_MISFIRE_GRACE_MINUTES` (10) late, e.g. after the Mac
-  slept; later than that it is skipped. Several missed runs become one.
-- **Failures**: an exception in a run is logged with its traceback; the next run still happens.
-- **Fresh connections**: `run()` ends with `close_all()`, so each run opens new connections and tunnels.
-- **Days by name only** (`mon-fri`, `sun`): APScheduler 3 counts day 0 as Monday, standard cron as
-  Sunday, so numbers are refused.
-- **Daylight saving time**: `SCHEDULE_FREQUENCY_HOURS` counts real hours, so after a clock change the run
-  times on the clock shift by an hour; use `SCHEDULE_TIMES` when the clock time matters. Avoid 03:00–03:59
-  Athens time: it is skipped in March and repeated in October (the scheduler warns at start).
-- **docker stop**: the schedule stops and a running job finishes (up to `stop_grace_period`, 2 min).
-- **Settings** are read at start: after changing `.env`, restart (`docker compose up -d` recreates the
-  container).
-
-The scheduler is independent of the rest: in another project, copy `scheduler/`, the SCHEDULER block of
-`.env.example`, the scheduler group of `requirements.txt`, and end your script with `sys.exit(start(job))`.
+Check a schedule before deploying: `python -m scheduler` prints it and the next 5
+run times. Behaviour: one run at a time (an overlapping run is skipped and
+logged); a run may start up to `SCHEDULE_MISFIRE_GRACE_MINUTES` (10) late; a
+failed run is logged and the next still happens; settings are read at start, so
+restart after changing `.env`. Pick a cadence to match how fresh ORCA needs the
+values (question 7 in `docs/ORCA_admin_questions.md`).
 
 ---
 
 ## 7. Databases: db/
 
-A database is named by the suffix of its `.env` settings: `DB_HOST_PROMINENCE` → `"prominence"`.
-Any name works; a new database only needs its block in `.env`.
+A database is named by the suffix of its `.env` settings
+(`DB_HOST_DATALAB` → `"datalab"`). This job uses `execute_script` and
+`check_table` on `datalab`; the full `db` API is available if needed:
 
 ```python
-from pathlib import Path
-from db import read_df, write_df, transaction, execute_script, connect, close_all
-
-df = read_df("prominence", "SELECT id, name FROM public.vessels WHERE active")
-df = read_df("triton", Path("sql/dql/core/boiler_report_inputs.sql"),
-             params={"vessels": ["EREIKOUSA"], "since": since})       # list → array, None → NULL
-write_df("datalab", df, "my_table", "analytics", mode="upsert", key=["vessel", "month"])
-with transaction("datalab") as conn:                                  # several statements, one commit
-    conn.execute(text("DELETE FROM analytics.my_table WHERE month < :m"), {"m": cutoff})
+from db import read_df, write_df, transaction, execute_script, check_table, close_all
 ```
 
 | Function | |
 |---|---|
-| `read_df(db, sql, params)` | query → DataFrame; `sql` is a `Path` (file) or the SQL text |
-| `write_df(db, df, table, schema, mode=, key=)` | DataFrame → existing table; `append`, `upsert`, `replace` (DELETE + INSERT, never DROP) |
-| `execute_script(db, path)` | run a DDL file in one transaction, as it is (no bind parameters) |
-| `transaction(db)` / `connect(db)` | connection with commit/rollback / without commit |
-| `check_connection(db)`, `check_table(...)` | used by `python -m db` and `check_before_run()` |
+| `execute_script(db, path)` | run a `.sql` file in one transaction, as-is (no bind parameters) — used by the reconcile |
+| `check_table(db, table, schema, columns=, key=)` | pre-flight: table exists, columns present, upsert key unique |
+| `read_df(db, sql, params)` | query → DataFrame (not used by the job; handy for inspection) |
+| `write_df(db, df, table, schema, mode=, key=)` | DataFrame → table (`append`/`upsert`/`replace`) |
+| `transaction(db)` / `connect(db)` | connection with / without commit |
 | `close_all()` | close every engine and tunnel |
 
-Docstrings in `db/io.py` describe the details: what `write_df` assumes and checks (table exists,
-columns match, upsert key is unique in the table and in the DataFrame), and how values are converted
-(NaN/NaT → NULL, numpy → Python, dict/list → JSON).
+Every connection gets: **read-only** on all databases but datalab; **TLS**
+`verify-full` against `certs/global-bundle.pem` (also through the tunnel);
+10 s connect timeout; session time zone UTC; **IAM login** for datalab (a fresh
+token per connection); **SSH tunnel** when `USE_SSH_TUNNEL=True`.
 
 Commands:
 
 ```zsh
-python -m db                                               # check every configured database
-python -m db apply sql/ddl/datalab/example_boiler_monthly.sql   # run on the database named by the folder
+python -m db                                   # check every configured database
+python -m db apply sql/ddl/datalab/<file>.sql  # run a DDL/seed file on datalab
 ```
 
-What every connection gets:
-- **Read-only** on every database but datalab (`default_transaction_read_only=on`), and `write_df`,
-  `transaction`, `execute_script` refuse other databases. The core users have no write rights anyway.
-- **TLS** `verify-full` against `certs/global-bundle.pem`, also through the tunnel: the connection goes
-  to the tunnel's local port (`hostaddr=127.0.0.1`) while the certificate is checked against the real
-  host name. `DB_SSLMODE_<NAME>=require` encrypts without checking.
-- **Timeouts**: 10 s to connect (`DB_CONNECT_TIMEOUT_<NAME>`); optional `DB_STATEMENT_TIMEOUT_<NAME>`.
-- **Session time zone UTC** (`DB_TIMEZONE_<NAME>`): timestamps without time zone are read as UTC.
-- **Passwords** with any characters (`@ / : %`): the connection URL is built with `URL.create`.
-- **IAM login** (`DB_AUTH_DATALAB=iam`): a fresh token per new connection. Servers: the instance role.
-  Mac: `~/.aws/credentials` (`DB_AWS_PROFILE_DATALAB` for a named profile).
-- **SSH tunnel** (`USE_SSH_TUNNEL=True`): opened on first use, restarted if it dropped; the SSH host is
-  probed first, so an unreachable host fails within the connect timeout.
-
-**Bind parameters**: SQLAlchemy reads a colon directly followed by a word as a bind parameter anywhere
-in a query, comments included. Write such a colon only where a value goes; `::numeric` casts are safe.
-DDL files run through `execute_script` are not parsed for bind parameters.
+`db/io.py` docstrings have the details.
 
 ---
 
-## 8. Inputs and outputs
-
-- `read_db(db, sql, params)`: a query; skipped with a warning (→ `None`) if `DB_HOST_<NAME>` is empty.
-- `read_csv_files(parse_dates=[...])`: the files in `DATA_FILENAME_CSV` (comma-separated, relative to
-  `data/`). `NULL`, `NA` and empty cells are read as missing.
-- `combine(frames)`: one DataFrame; every row has its `source`: `prominence`, `triton`, `csv:<file>`.
-- `write_outputs(result, datalab=DATALAB)`: datalab if `DATALAB_WRITE=True`; CSV if `OUTPUT_FILENAME_CSV`
-  is set (`{date}`, `{datetime}` replaced, UTC); nothing if `DRY_RUN=True`.
-- Extra outputs: `to_csv(df, "raw_{date}.csv")`, `to_datalab(df, OTHER_TARGET)`; both obey `DRY_RUN`
-  (and `to_datalab` obeys `DATALAB_WRITE`).
-
-In Docker only `data/` and `logs/` of the project are visible (mounted at `/app/data`, `/app/logs`):
-put CSV input in `data/`.
-
----
-
-## 9. The example: monthly boiler metrics
-
-`sql/dql/core/boiler_report_inputs.sql` returns one row per captain report (noon, port noon, arrival,
-departure) with boiler inputs. `example/metrics.py` turns it into one row per source, vessel and month,
-one column per function (`METRICS`), with P = ME shaft power, B = boiler fuel (LSMGO), dp = exhaust gas
-differential pressure, over at-sea noon reports:
-
-| Column | Definition |
-|---|---|
-| `n_sea_reports` | noon reports with P and B |
-| `mean_me_power_kw` | mean P |
-| `corr_power_boiler_fuel` | Pearson r of P and B; NULL below 8 reports |
-| `boiler_fuel_slope` | least-squares slope of B on P, t/day per MW; NULL below 8 reports |
-| `eg_dp_per_mw` | median dp / P (P in MW, P > 1 MW) |
-| `share_out_of_range` | share of all reports with a value outside `PLAUSIBLE_RANGES` |
-
-The table and view: `sql/ddl/datalab/example_boiler_monthly.sql` (`analytics.example_boiler_monthly`,
-`analytics.v_example_boiler_monthly`). Module docstring of `example/metrics.py`: more function examples
-and how to add a column.
-
----
-
-## 10. Deleting what a project does not use
-
-- **The example** (always, once you have your own processing): `example/`, `sql/dql/core/boiler_report_inputs.sql`,
-  `sql/ddl/datalab/example_boiler_monthly.sql`, `data/sample/`, `tests/example/`; in `main.py` the example
-  import and settings. If you created them in datalab:
-  `DROP VIEW analytics.v_example_boiler_monthly; DROP TABLE analytics.example_boiler_monthly;`
-- **No databases** (CSV only): `db/`, `sql/`, `tests/db/`, `tests/integration/`, the db group of
-  `requirements.txt`; in `main.py` `from db import close_all` and its call, and `DATABASES = []`.
-- **No scheduler**: keeping it costs nothing (`USE_SCHEDULER=False`). To remove it: `scheduler/`,
-  `tests/scheduler/`, its requirements group, the healthcheck in `docker-compose.yml`; in `main.py`
-  replace `sys.exit(start(run))` with `run()`.
-
----
-
-## 11. Tests
+## 8. Tests
 
 ```zsh
-pytest                    # unit tests: settings, SQL, write checks, scheduler, example, main.py (no database)
-pytest -m postgres        # integration tests against a local PostgreSQL (skipped unless TEST_PG_* is set)
+pytest                    # unit tests (settings, SQL checks, scheduler) — no database
+pytest -m postgres        # integration tests against a local PostgreSQL (skipped unless TEST_PG_* set)
 ```
 
-Integration tests need an empty database you own, e.g. with Homebrew:
-
-```zsh
-brew install postgresql@16 && brew services start postgresql@16
-createdb template_test
-TEST_PG_HOST=localhost TEST_PG_DBNAME=template_test TEST_PG_USER=$USER TEST_PG_PASSWORD=x pytest -m postgres
-```
-
-Tests never read your `.env`: `tests/conftest.py` clears every setting and points the modules at a
-non-existent `.env`, so each test sets exactly what it needs.
+`tests/conftest.py` clears every setting and points the modules at a non-existent
+`.env`, so tests never read your real `.env`.
 
 ---
 
-## 12. Git commands
+## 9. Deleting the template example
 
-Mac (where all changes are made):
-
-```zsh
-git clone git@github.com:dskliros/<project>.git   # first time
-git status                                        # what changed
-git diff                                          # the changes themselves
-git add main.py sql/ example/                     # stage files (or: git add -A for everything)
-git commit -m "Describe the change"
-git push                                          # to GitHub
-git pull                                          # get commits made elsewhere
-git log --oneline -15                             # recent history
-git restore <file>                                # discard uncommitted changes to a file
-```
-
-Server (never commit there):
-
-```zsh
-git clone git@github.com:dskliros/<project>.git   # first time, in /srv/repos/<group>
-git pull --ff-only                                # update; fails instead of merging if the copies differ
-```
-
-**Never `git commit --amend` (or rebase) a commit that is already pushed**: the server's copy then no
-longer matches GitHub and `git pull --ff-only` fails. Make a new commit instead.
-
-`.gitignore` keeps `.env`, `secrets/`, keys (`*.pem` except the certificate bundle),
-`docker-compose.override.yml`, `data/` (except `data/sample/`), `logs/`, Vim swap files, `.DS_Store`
-and `.aider*` out of git. `.dockerignore` keeps settings, keys, data, logs and tests out of the image.
+This project replaced the template's boiler-metrics example. Remove its leftovers
+(the `example/` package is already deleted; these may remain): `tests/example/`,
+`sql/dql/core/boiler_report_inputs.sql`, `sql/ddl/datalab/example_boiler_monthly.sql`,
+`data/sample/boiler_report_inputs.csv`, and — if present — example references in
+`tests/test_main.py`. (This project's `main.py` already imports nothing from the
+example.)
 
 ---
 
-## 13. Updating a project from the template
+## 10. Production cutover
 
-Projects are copies: a fix to `db/`, `scheduler/` or `pipeline/` in the template does not reach them by
-itself. To bring a module up to date in a project:
+The same SQL and `sync.py` run unchanged against the production ORCA database;
+only the `datalab` connection target changes. Differences from the DataLab test:
+- **Do not** apply `external_data.sql` (the test DDL) or any teardown there —
+  `external_data` is the platform's real schema, owned by the platform.
+- The field seed (`01_fields_seed.sql`) is applied only if admins accept direct
+  `INSERT` registration (question 5).
+- Confirm the connecting role has write rights on `external_data` (question 4).
+- Resolve questions 1–3 in `docs/ORCA_admin_questions.md` first — each could
+  change the field design.
+
+---
+
+## 11. Updating a module from the template
+
+The `db/`, `scheduler/`, `pipeline/` modules are copies. To update one:
 
 ```zsh
-git remote add template git@github.com:prominencemaritime/data-pipeline-template.git    # once per project
+git remote add template git@github.com:prominencemaritime/data-pipeline-template.git  # once
 git fetch template
-git diff HEAD template/main -- db/                              # what would change
-git checkout template/main -- db/                               # take the template's db/
-pytest && git commit -m "Update db/ from template"         # checkout already staged the files
+git diff HEAD template/main -- db/           # what would change
+git checkout template/main -- db/            # take the template's db/
+pytest && git commit -m "Update db/ from template"
 ```
 
-The same works for `scheduler/`, `pipeline/`, `Dockerfile`. Compare `__version__` in each module's
-`__init__.py` to see which projects lag behind.
+Compare `__version__` in each module's `__init__.py` to see which lag behind.
 
 ---
 
-## 14. QuickSight access to new tables
-
-QuickSight's read access to `analytics` covers new tables and views only if default privileges were set
-for the user that creates them (the datalab user). Check once, connected to datalab:
-
-```sql
-SELECT pg_get_userbyid(defaclrole) AS creator, defaclacl
-FROM pg_default_acl
-WHERE defaclnamespace = 'analytics'::regnamespace;
-```
-
-If the datalab user is not listed as `creator`, an admin grants each new view to QuickSight, or sets the
-default once: `ALTER DEFAULT PRIVILEGES FOR ROLE <datalab user> IN SCHEMA analytics GRANT SELECT ON TABLES TO <quicksight user>;`
-
----
-
-## 15. Troubleshooting
+## 12. Troubleshooting
 
 | Message | Cause and fix |
 |---|---|
-| `Certificate bundle ... not found` | `certs/global-bundle.pem` missing: copy it in (section 1) |
-| `server certificate for "x" does not match host name` | `DB_HOST_<NAME>` must be the RDS endpoint name, not an IP |
-| `SSH key path is a directory` | Docker mounted a path that does not exist on the host: fix `docker-compose.override.yml` |
-| `Cannot reach SSH host ...` | `SSH_HOST`/`SSH_PORT` wrong, or no network route from here |
-| `timeout expired` (direct connection) | network or security group blocks the database from this machine |
-| `No AWS credentials for the IAM login` | Mac: `~/.aws/credentials`; server: the instance role |
+| `external_data sync pre-flight failed: table … does not exist` | run the DDL/seed: `python -m db apply sql/ddl/datalab/external_data.sql` then `01_fields_seed.sql` |
+| `… has no primary key or unique constraint on (field_id, entity_id)` | the `field_values` unique constraint is missing: re-apply `external_data.sql` |
+| `permission denied for schema external_data` | the datalab user is not `data` or a member: see §3 |
+| `new row … violates check constraint "field_values_exactly_one_value"` | a row set more than one `value_*` column (or none): the engine should set `value_text` only |
 | `PAM authentication failed` (datalab) | IAM: wrong `DB_REGION_DATALAB`, wrong user, or the role lacks `rds-db:connect` |
-| `DATALAB_WRITE=True, but table ... does not exist` | run the DDL: `python -m db apply sql/ddl/datalab/<file>.sql` |
-| `... has no column(s) ...` | the DataFrame and the DDL differ: add the column (`ALTER TABLE`) or drop it from the DataFrame |
-| `cannot execute ... in a read-only transaction` | a write to prominence/triton: only datalab accepts writes |
-| `A value is required for bind parameter 'x'` | a colon followed by `x` in a query (often in a comment): rephrase it |
-| Container restarts every few seconds | `restart: unless-stopped` with `USE_SCHEDULER=False` (section 5) |
-| Password works in the venv but not in Docker | special characters: wrap the value in single quotes in `.env` |
+| `Certificate bundle … not found` | `certs/global-bundle.pem` missing: copy it from the risk engine's `secrets/` |
+| `A value is required for bind parameter 'x'` | a colon-word in a query parsed as a bind param — but the reconcile runs via `execute_script`, which does **not** parse bind parameters, so this should not arise there |
+| Container restarts every few seconds | `restart: unless-stopped` with `USE_SCHEDULER=False` |

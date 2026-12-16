@@ -1,3 +1,4 @@
+# db/io.py
 """
 Reading and writing: queries into DataFrames, transactions, DDL files, DataFrames into tables, checks.
 
@@ -103,7 +104,7 @@ def read_df(name: str, sql: str | Path, params: dict | None = None, **read_sql_k
     coerce_float); pass coerce_float=False to keep Decimal, e.g. for money.
 
     >>> read_df("prominence", "SELECT id, name FROM public.vessels WHERE active")
-    >>> read_df("prominence", Path("sql/dql/core/boiler_report_inputs.sql"),
+    >>> read_df("prominence", Path("sql/dql/core_prominence/boiler_report_inputs.sql"),
     ...         params={"vessels": ["EREIKOUSA"], "since": datetime(2026, 1, 1, tzinfo=timezone.utc)})
     >>> read_df("datalab", "SELECT * FROM analytics.example_boiler_monthly WHERE month >= :m",
     ...         params={"m": date(2026, 1, 1)})

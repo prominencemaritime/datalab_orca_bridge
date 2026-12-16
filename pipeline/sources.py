@@ -1,3 +1,4 @@
+# pipeline/sources.py
 """
 Reading inputs: database queries and CSV files, each tagged with a 'source' column, stacked by combine().
 """

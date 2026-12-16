@@ -1,3 +1,4 @@
+# db/__init__.py
 """
 Database access for core_prominence, core_triton and datalab: read from all of them, write to datalab.
 
@@ -8,7 +9,7 @@ and close_all() closes them. Settings reference: db/settings.py.
     from db import read_df, write_df, transaction, execute_script
 
     df = read_df("prominence", "SELECT id, name FROM public.vessels WHERE active")
-    df = read_df("prominence", Path("sql/dql/core/boiler_report_inputs.sql"),
+    df = read_df("prominence", Path("sql/dql/core_prominence/boiler_report_inputs.sql"),
                  params={"vessels": ["EREIKOUSA"], "since": since})
     write_df("datalab", result, "example_boiler_monthly", "analytics",
              mode="upsert", key=["source", "vessel", "month"])

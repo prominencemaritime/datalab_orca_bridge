@@ -1,3 +1,4 @@
+# pipeline/settings.py
 """
 Run switches from .env, read on first use.
 

@@ -1,3 +1,4 @@
+# tests/integration/test_postgres.py
 """
 Integration tests against a real PostgreSQL database you own (never a production database).
 
@@ -6,7 +7,9 @@ Run with:
 Optional: TEST_PG_PORT (5432), TEST_PG_SSLMODE (disable), TEST_PG_SSLROOTCERT.
 
 The tests configure that one database twice: as "datalab" (writable) and as "prominence" (read-only
-sessions). They create the schema analytics if needed, and drop the tables they create.
+sessions). They create the schema analytics if needed, and drop the tables they create. These cover
+the db/ layer (execute_script, write_df modes and checks, bind parameters, read-only sessions); the
+external_data sync's SQL is validated separately.
 """
 import datetime as dt
 import os
@@ -17,8 +20,6 @@ import pytest
 from sqlalchemy import text
 
 import db
-import main
-from example.metrics import OUTPUT_COLUMNS
 
 pytestmark = [
     pytest.mark.postgres,
@@ -47,8 +48,6 @@ def pg(env, tmp_path):
         "CREATE SCHEMA IF NOT EXISTS analytics;\n"
         "/* colon words :like_this and 100% signs pass through untouched */\n"
         "DROP TABLE IF EXISTS analytics.template_test;\n"
-        "DROP VIEW IF EXISTS analytics.v_example_boiler_monthly;\n"
-        "DROP TABLE IF EXISTS analytics.example_boiler_monthly;\n"
         "CREATE TABLE analytics.template_test (k text, m date, v double precision, n integer, j jsonb,\n"
         "    t timestamptz, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (k, m));\n"
         "CREATE OR REPLACE FUNCTION analytics.template_test_fn() RETURNS text LANGUAGE sql\n"
@@ -60,8 +59,6 @@ def pg(env, tmp_path):
     with db.transaction("datalab") as conn:
         conn.execute(text("DROP TABLE IF EXISTS analytics.template_test"))
         conn.execute(text("DROP FUNCTION IF EXISTS analytics.template_test_fn()"))
-        conn.execute(text("DROP VIEW IF EXISTS analytics.v_example_boiler_monthly"))
-        conn.execute(text("DROP TABLE IF EXISTS analytics.example_boiler_monthly"))
 
 
 FRAME = pd.DataFrame({
@@ -128,18 +125,3 @@ def test_core_sessions_are_read_only(pg):
     status = db.check_connection("prominence")
     assert status.ok and status.read_only
     assert db.check_connection("datalab").read_only is False
-
-
-def test_main_writes_the_example_to_datalab(pg, env, data_dir, monkeypatch):
-    monkeypatch.setattr(main, "DATABASES", [])
-    env(DATA_FILENAME_CSV="sample/boiler_report_inputs.csv", DATALAB_WRITE="True")
-    with pytest.raises(Exception, match="python -m db apply sql/ddl/datalab/example_boiler_monthly.sql"):
-        main.run()                                                       # table not created yet
-    db.execute_script("datalab", main.DATALAB.ddl)
-    main.run()
-    main.run()                                                           # upsert: same rows again
-    rows = db.read_df("datalab", "SELECT * FROM analytics.example_boiler_monthly")
-    assert len(rows) == 14 and tuple(rows.columns) == OUTPUT_COLUMNS
-    view = db.read_df("datalab", "SELECT month_label, corr_power_boiler_fuel FROM analytics.v_example_boiler_monthly "
-                                 "WHERE month_label = '2026-02'")
-    assert len(view) == 1
