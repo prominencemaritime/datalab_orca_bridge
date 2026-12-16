@@ -1,0 +1,17 @@
+# Mac only: Docker on the Mac reaches core_prominence and core_triton through the SSH tunnel, and datalab
+# with the AWS keys in ~/.aws.
+#
+#   cp docker-compose.override.yml.example docker-compose.override.yml
+#   then replace /Users/YOU with your home folder (echo $HOME), and the key file name if yours differs.
+#
+# docker-compose.override.yml is gitignored. Compose merges it into docker-compose.yml automatically,
+# so it must never exist on a server. If a path on the left does not exist, Docker creates a directory
+# there: the run then stops with "SSH key path is a directory".
+
+services:
+  app:
+    environment:
+      SSH_KEY_PATH: /run/secrets/ssh_key
+    volumes:
+      - /Users/YOU/.ssh/datalab_prominence_prod.pem:/run/secrets/ssh_key:ro
+      - /Users/YOU/.aws:/home/app/.aws:ro

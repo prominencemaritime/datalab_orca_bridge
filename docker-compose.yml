@@ -1,0 +1,31 @@
+# One service. Settings come from .env (env_file). Mac-only mounts (SSH key, ~/.aws) are in
+# docker-compose.override.yml, which Compose merges automatically and which must not exist on a server.
+#
+# restart must match USE_SCHEDULER in .env:
+#   USE_SCHEDULER=False  ->  restart: "no"            run with:  docker compose run --rm app
+#   USE_SCHEDULER=True   ->  restart: unless-stopped  run with:  docker compose up -d --build
+# With unless-stopped and USE_SCHEDULER=False, Docker restarts every finished run: it runs in a loop.
+# With "no" and USE_SCHEDULER=True, the scheduler does not come back after a reboot.
+#
+# Container name: Compose names it after the project folder (e.g. myproject-app-1).
+# To set your own, uncomment container_name below (it must be unique on the machine).
+
+services:
+  app:
+    build:
+      context: .
+    # container_name: myproject
+    env_file:
+      - .env
+    volumes:
+      - ./logs:/app/logs
+      - ./data:/app/data
+    restart: "no"
+    # restart: unless-stopped
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD", "python", "-m", "scheduler", "health"]
+      interval: 5m
+      timeout: 30s
+      start_period: 1m
+      retries: 2

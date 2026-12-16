@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+venv/
+.venv/
+env/
+
+# Settings and secrets: never in git
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+!certs/global-bundle.pem
+docker-compose.override.yml
+
+# Data and logs: the folders stay, their contents are ignored (except the sample data)
+data/*
+!data/sample/
+logs/*
+!logs/.gitkeep
+
+# Editors and OS
+*.sw?
+.DS_Store
+.aider*
+.vscode/
+.idea/

@@ -1,0 +1,28 @@
+# Settings and secrets: never baked into the image (settings come from env_file at run time)
+.env
+.env.*
+secrets/
+**/*.pem
+!certs/global-bundle.pem
+docker-compose*.yml
+
+# Mounted at run time
+data/
+logs/
+
+# Not needed in the image
+.git/
+.gitignore
+tests/
+requirements-dev.txt
+pytest.ini
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+venv/
+.venv/
+**/*.sw?
+**/.DS_Store
+.aider*
+.vscode/
+.idea/
